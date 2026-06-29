@@ -5,25 +5,36 @@ AnyConnect is not fun on Linux. This is a tiny, dependency-free launcher around
 that speaks Cisco AnyConnect — preconfigured for **Example Org's VPN**
 (`vpn.example.edu`).
 
-It bakes in the three things you'd otherwise have to remember every time:
+It bakes in the things you'd otherwise have to discover and remember every time:
 
 - the **protocol** (`anyconnect`),
+- a real **AnyConnect User-Agent** — without it the gateway hides SSO and only
+  offers a dead-end password form (see below),
+- **external-browser SAML SSO** so you log in with Microsoft like you normally
+  do,
 - the gateway's **server-certificate pin** (Example Org uses an internal CA that
   isn't in the public trust store, so verification fails without it), and
 - the **auth group** (`EXAMPLE_SSO`).
 
-So connecting becomes one command. openconnect prompts for the password itself
-(echo off, never in `argv` or your shell history), and because it owns the
-terminal it also handles retries and any second-factor / challenge prompts the
-gateway returns.
+So connecting becomes one command and a browser login.
 
 ## How the gateway actually authenticates
 
-`vpn.example.edu` is a Cisco ASA running the AnyConnect protocol. It offers a
-single auth group, `EXAMPLE_SSO`, which presents a **username + password** form
-(authenticated against the directory). The gateway *also* advertises SAML
-single-sign-on as a fallback (`--sso` below). Username/password is the default
-path and the one most people want.
+`vpn.example.edu` is a Cisco ASA running the AnyConnect protocol with
+Microsoft (Entra/Azure AD) **SAML single-sign-on**. The catch: the ASA only
+serves the SSO flow to clients that identify themselves as the genuine Cisco
+AnyConnect app. Stock openconnect, with its own User-Agent, instead gets a
+plain username/password form that authenticates against nothing useful and just
+loops forever.
+
+This wrapper spoofs the AnyConnect User-Agent, which makes the gateway return
+its real flow (`sso-v2-login` / `browser-mode=external`). openconnect then opens
+your browser to the Microsoft login, you authenticate (with MFA), and the SAML
+token is handed back to openconnect to bring up the tunnel.
+
+A legacy username/password path is still available via `--aaa` for the rare
+account that uses it, but SSO is the default and the one that works for West
+Point.
 
 ## Requirements (Ubuntu / Debian)
 
@@ -53,32 +64,39 @@ sudo make install        # -> /usr/local/bin/oc-sso-wrap
 openconnect needs root to create the tunnel device, so run with `sudo`:
 
 ```sh
-sudo ./oc-sso-wrap -u your.name
+sudo ./oc-sso-wrap
 ```
 
-You'll be prompted for your VPN password, and the tunnel comes up. Leave it
-running; press `Ctrl-C` to disconnect.
+Your browser opens to the Microsoft sign-in page. Authenticate (and approve
+MFA); the tunnel comes up automatically. Leave the terminal running; press
+`Ctrl-C` to disconnect.
 
-### SAML single-sign-on (fallback)
-
-If you'd rather authenticate in a browser via the gateway's SSO flow:
+If `sudo` launches the browser as root or not at all, pick the browser
+explicitly:
 
 ```sh
-sudo ./oc-sso-wrap --sso -b firefox
+sudo ./oc-sso-wrap -b firefox
 ```
 
-This hands the SAML exchange to openconnect's external-browser support.
+### Legacy username/password (`--aaa`)
+
+Only if your account uses the old AAA path instead of SSO:
+
+```sh
+sudo ./oc-sso-wrap --aaa -u your.name
+```
 
 ### Options
 
 ```
-  -u, --user USER        VPN username (required unless --sso)
-  -g, --group GROUP      auth group              (default: EXAMPLE_SSO)
-  -s, --server HOST      VPN gateway             (default: vpn.example.edu)
-  -p, --protocol PROTO   openconnect protocol    (default: anyconnect)
-  -c, --servercert PIN   server cert pin         (default: built-in)
-      --sso              use SAML external-browser SSO instead of password
-  -b, --browser CMD      browser to open for --sso (default: xdg-open)
+  -b, --browser CMD      browser to open for SSO  (default: xdg-open)
+  -g, --group GROUP      auth group               (default: EXAMPLE_SSO)
+  -s, --server HOST      VPN gateway              (default: vpn.example.edu)
+  -p, --protocol PROTO   openconnect protocol     (default: anyconnect)
+  -c, --servercert PIN   server cert pin          (default: built-in)
+  -A, --useragent STR    HTTP User-Agent          (default: built-in)
+      --aaa              use the legacy username/password path instead
+  -u, --user USER        username (only used with --aaa)
   -n, --dry-run          print the openconnect command and exit
   -h, --help             help
   -V, --version          version
@@ -87,7 +105,7 @@ This hands the SAML exchange to openconnect's external-browser support.
 Anything after a `--` is passed straight through to `openconnect`, e.g.:
 
 ```sh
-sudo ./oc-sso-wrap -u your.name -- --background --pid-file /run/oc.pid
+sudo ./oc-sso-wrap -- --background --pid-file /run/oc.pid
 ```
 
 ## Verifying / updating the certificate pin
