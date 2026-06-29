@@ -120,6 +120,31 @@ static char *slurp_fd(int fd)
     return buf;
 }
 
+/* Resolve a command to an absolute path by searching $PATH, because
+ * openconnect execve()s the --external-browser value directly and does NOT
+ * search PATH itself. Returns malloc'd path, or NULL if not found/executable.
+ * A value that already contains '/' is returned as-is. */
+static char *which(const char *cmd)
+{
+    if (strchr(cmd, '/'))
+        return strdup(cmd);
+    const char *path = getenv("PATH");
+    if (!path || !*path)
+        path = "/usr/local/bin:/usr/bin:/bin";
+    char *dirs = strdup(path);
+    if (!dirs)
+        return NULL;
+    char *saveptr = NULL, *found = NULL;
+    for (char *d = strtok_r(dirs, ":", &saveptr); d;
+         d = strtok_r(NULL, ":", &saveptr)) {
+        char cand[4096];
+        snprintf(cand, sizeof cand, "%s/%s", d, cmd);
+        if (access(cand, X_OK) == 0) { found = strdup(cand); break; }
+    }
+    free(dirs);
+    return found;
+}
+
 /* Extract VALUE from a `KEY='VALUE'` line in buf. Returns malloc'd or NULL. */
 static char *extract(const char *buf, const char *key)
 {
@@ -221,7 +246,16 @@ int main(int argc, char **argv)
         snprintf(user_arg, sizeof user_arg, "--user=%s", user);
         p1[n++] = user_arg;
     } else {
-        snprintf(browser_arg, sizeof browser_arg, "--external-browser=%s", browser);
+        char *bpath = which(browser);
+        if (!bpath) {
+            fprintf(stderr,
+                "error: browser '%s' not found in PATH.\n"
+                "openconnect needs an absolute path; pass one with -b, e.g.\n"
+                "  -b /usr/bin/firefox\n", browser);
+            return 2;
+        }
+        snprintf(browser_arg, sizeof browser_arg, "--external-browser=%s", bpath);
+        free(bpath);
         p1[n++] = browser_arg;
     }
     p1[n++] = (char *)"--authenticate";
