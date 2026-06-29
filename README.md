@@ -13,28 +13,42 @@ It bakes in the things you'd otherwise have to discover and remember every time:
 - **external-browser SAML SSO** so you log in with Microsoft like you normally
   do,
 - the gateway's **server-certificate pin** (Example Org uses an internal CA that
-  isn't in the public trust store, so verification fails without it), and
-- the **auth group** (`EXAMPLE_SSO`).
+  isn't in the public trust store, so verification fails without it),
+- the **auth group** (`EXAMPLE_SSO`), and
+- the **two-phase split** that lets the browser run as you while the tunnel runs
+  as root.
 
 So connecting becomes one command and a browser login.
 
 ## How the gateway actually authenticates
 
 `vpn.example.edu` is a Cisco ASA running the AnyConnect protocol with
-Microsoft (Entra/Azure AD) **SAML single-sign-on**. The catch: the ASA only
-serves the SSO flow to clients that identify themselves as the genuine Cisco
-AnyConnect app. Stock openconnect, with its own User-Agent, instead gets a
-plain username/password form that authenticates against nothing useful and just
-loops forever.
+Microsoft (Entra/Azure AD) **SAML single-sign-on**. Two catches:
 
-This wrapper spoofs the AnyConnect User-Agent, which makes the gateway return
-its real flow (`sso-v2-login` / `browser-mode=external`). openconnect then opens
-your browser to the Microsoft login, you authenticate (with MFA), and the SAML
-token is handed back to openconnect to bring up the tunnel.
+1. The ASA only serves the SSO flow to clients that identify themselves as the
+   genuine Cisco AnyConnect app. Stock openconnect, with its own User-Agent,
+   instead gets a plain username/password form that authenticates against
+   nothing useful and just loops forever. The wrapper spoofs the AnyConnect
+   User-Agent so the gateway returns its real flow (`sso-v2-login` /
+   `browser-mode=external`).
+
+2. The login happens in an **external browser**, which must run as *you* (to
+   reach your display and your saved Microsoft session) — but openconnect needs
+   **root** to create the tunnel device. Those conflict, so the wrapper uses
+   openconnect's documented two-phase flow:
+
+   - **Phase 1 (as you, no sudo):** `openconnect --authenticate` opens your
+     browser; you sign in (with MFA); it prints an auth cookie.
+   - **Phase 2 (as root):** `openconnect --cookie-on-stdin` uses that cookie to
+     bring the tunnel up.
+
+   You run the wrapper **without** sudo; it asks for your sudo password only for
+   phase 2.
 
 A legacy username/password path is still available via `--aaa` for the rare
-account that uses it, but SSO is the default and the one that works for West
-Point.
+account that uses it (same two-phase flow, prompting for a password in the
+terminal instead of opening a browser), but SSO is the default and the one that
+works for Example Org.
 
 ## Requirements (Ubuntu / Debian)
 
@@ -61,21 +75,20 @@ sudo make install        # -> /usr/local/bin/oc-sso-wrap
 
 ## Use
 
-openconnect needs root to create the tunnel device, so run with `sudo`:
+Run it **without** sudo:
 
 ```sh
-sudo ./oc-sso-wrap
+./oc-sso-wrap
 ```
 
 Your browser opens to the Microsoft sign-in page. Authenticate (and approve
-MFA); the tunnel comes up automatically. Leave the terminal running; press
-`Ctrl-C` to disconnect.
+MFA); the wrapper then asks for your **sudo** password and brings the tunnel up.
+Leave the terminal running; press `Ctrl-C` to disconnect.
 
-If `sudo` launches the browser as root or not at all, pick the browser
-explicitly:
+To pick a specific browser:
 
 ```sh
-sudo ./oc-sso-wrap -b firefox
+./oc-sso-wrap -b firefox
 ```
 
 ### Legacy username/password (`--aaa`)
@@ -83,7 +96,7 @@ sudo ./oc-sso-wrap -b firefox
 Only if your account uses the old AAA path instead of SSO:
 
 ```sh
-sudo ./oc-sso-wrap --aaa -u your.name
+./oc-sso-wrap --aaa -u your.name
 ```
 
 ### Options
@@ -93,19 +106,20 @@ sudo ./oc-sso-wrap --aaa -u your.name
   -g, --group GROUP      auth group               (default: EXAMPLE_SSO)
   -s, --server HOST      VPN gateway              (default: vpn.example.edu)
   -p, --protocol PROTO   openconnect protocol     (default: anyconnect)
-  -c, --servercert PIN   server cert pin          (default: built-in)
+  -c, --servercert PIN   server cert pin fallback (default: built-in)
   -A, --useragent STR    HTTP User-Agent          (default: built-in)
       --aaa              use the legacy username/password path instead
   -u, --user USER        username (only used with --aaa)
-  -n, --dry-run          print the openconnect command and exit
+  -n, --dry-run          print the commands and exit
   -h, --help             help
   -V, --version          version
 ```
 
-Anything after a `--` is passed straight through to `openconnect`, e.g.:
+Anything after a `--` is passed straight through to the phase-2 (tunnel)
+`openconnect`, e.g.:
 
 ```sh
-sudo ./oc-sso-wrap -- --background --pid-file /run/oc.pid
+./oc-sso-wrap -- --background
 ```
 
 ## Verifying / updating the certificate pin
