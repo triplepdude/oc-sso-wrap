@@ -1,0 +1,8 @@
+# compiled binary
+/oc-sso-wrap
+
+# editor / OS cruft
+*.o
+*.swp
+*~
+.DS_Store
