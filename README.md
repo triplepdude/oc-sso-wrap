@@ -12,9 +12,10 @@ It bakes in the three things you'd otherwise have to remember every time:
   isn't in the public trust store, so verification fails without it), and
 - the **auth group** (`EXAMPLE_SSO`).
 
-So connecting becomes one command, and your password is read from the terminal
-and piped to openconnect — never put in `argv`, the process list, or your shell
-history.
+So connecting becomes one command. openconnect prompts for the password itself
+(echo off, never in `argv` or your shell history), and because it owns the
+terminal it also handles retries and any second-factor / challenge prompts the
+gateway returns.
 
 ## How the gateway actually authenticates
 
@@ -66,8 +67,7 @@ If you'd rather authenticate in a browser via the gateway's SSO flow:
 sudo ./oc-sso-wrap --sso -b firefox
 ```
 
-This hands the SAML exchange to openconnect's external-browser support; no
-password is read by the wrapper.
+This hands the SAML exchange to openconnect's external-browser support.
 
 ### Options
 

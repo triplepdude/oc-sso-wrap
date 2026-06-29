@@ -6,13 +6,14 @@
  * protocol and is open source, but you have to remember a fistful of flags:
  * the protocol, the server-cert pin (Example Org uses an internal CA that
  * isn't in the public trust store), and the auth group. This wrapper bakes
- * those defaults in and handles the VPN password securely so a connection is
- * a single command:
+ * those defaults in so a connection is a single command:
  *
  *     sudo oc-sso-wrap -u your.name
  *
- * It reads the password straight from the terminal (never the shell history
- * or argv) and feeds it to openconnect over a pipe via --passwd-on-stdin.
+ * openconnect prompts for the password itself, directly on the terminal
+ * (echo off, never in argv or shell history) -- and because it owns the tty
+ * it also handles retries and any second-factor / challenge prompts the
+ * gateway throws back.
  *
  * The gateway also advertises SAML single-sign-on as a fallback; pass --sso
  * to let openconnect drive an external browser for that flow instead.
@@ -26,10 +27,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
-#include <sys/wait.h>
-#include <sys/types.h>
 
-#define OC_SSO_WRAP_VERSION "1.0.0"
+#define OC_SSO_WRAP_VERSION "1.1.0"
 
 /* Example Org gateway defaults. Override any of these on the command line. */
 #define DEFAULT_SERVER   "vpn.example.edu"
@@ -68,23 +67,10 @@ static void usage(const char *argv0)
 "Anything after `--' is passed straight through to openconnect.\n"
 "\n"
 "openconnect needs root to create the tun device, so run this with sudo.\n"
-"The password is read from the terminal and piped to openconnect; it is\n"
+"It prompts for the password itself, on the terminal -- the password is\n"
 "never placed in argv or your shell history.\n",
         OC_SSO_WRAP_VERSION, argv0, DEFAULT_GROUP, DEFAULT_SERVER,
         DEFAULT_PROTOCOL);
-}
-
-/* Read a password from the controlling terminal with echo disabled.
- * Returns a malloc'd string the caller must free, or NULL on error. */
-static char *read_password(const char *prompt)
-{
-    char *pw = getpass(prompt); /* reads from /dev/tty, not stdin */
-    if (!pw)
-        return NULL;
-    char *dup = strdup(pw);
-    /* Scrub the static buffer getpass() may have left the password in. */
-    memset(pw, 0, strlen(pw));
-    return dup;
 }
 
 int main(int argc, char **argv)
@@ -97,18 +83,11 @@ int main(int argc, char **argv)
     const char *browser    = "xdg-open";
     int use_sso = 0, dry_run = 0;
 
-    /* Find a `--` separator: args after it go to openconnect verbatim. */
+    /* Find a `--' separator: args after it go to openconnect verbatim. */
     int passthrough_at = argc;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) { passthrough_at = i; break; }
     }
-
-    static const struct { const char *s, *l; int has_arg; } opts[] = {
-        {"-u","--user",1},{"-g","--group",1},{"-s","--server",1},
-        {"-p","--protocol",1},{"-c","--servercert",1},{"-b","--browser",1},
-        {0,0,0}
-    };
-    (void)opts;
 
     for (int i = 1; i < passthrough_at; i++) {
         const char *a = argv[i];
@@ -118,7 +97,7 @@ int main(int argc, char **argv)
                 return 2; \
             } \
         } while (0)
-        if (!strcmp(a,"-u")||!strcmp(a,"--user"))        { NEEDARG(); user=argv[++i]; }
+        if (!strcmp(a,"-u")||!strcmp(a,"--user"))            { NEEDARG(); user=argv[++i]; }
         else if (!strcmp(a,"-g")||!strcmp(a,"--group"))      { NEEDARG(); group=argv[++i]; }
         else if (!strcmp(a,"-s")||!strcmp(a,"--server"))     { NEEDARG(); server=argv[++i]; }
         else if (!strcmp(a,"-p")||!strcmp(a,"--protocol"))   { NEEDARG(); protocol=argv[++i]; }
@@ -145,9 +124,9 @@ int main(int argc, char **argv)
 
     /* Build the openconnect argv. */
     char proto_arg[64], cert_arg[256], group_arg[256], user_arg[256], browser_arg[256];
-    snprintf(proto_arg,  sizeof proto_arg,  "--protocol=%s", protocol);
-    snprintf(cert_arg,   sizeof cert_arg,   "--servercert=%s", servercert);
-    snprintf(group_arg,  sizeof group_arg,  "--authgroup=%s", group);
+    snprintf(proto_arg, sizeof proto_arg, "--protocol=%s", protocol);
+    snprintf(cert_arg,  sizeof cert_arg,  "--servercert=%s", servercert);
+    snprintf(group_arg, sizeof group_arg, "--authgroup=%s", group);
 
     char *oc_argv[24];
     int n = 0;
@@ -162,8 +141,6 @@ int main(int argc, char **argv)
     if (use_sso) {
         snprintf(browser_arg, sizeof browser_arg, "--external-browser=%s", browser);
         oc_argv[n++] = browser_arg;
-    } else {
-        oc_argv[n++] = (char *)"--passwd-on-stdin";
     }
     /* user-supplied passthrough args */
     for (int i = passthrough_at + 1; i < argc && n < 22; i++)
@@ -174,67 +151,14 @@ int main(int argc, char **argv)
     if (dry_run) {
         printf("would exec:");
         for (int i = 0; oc_argv[i]; i++) printf(" %s", oc_argv[i]);
-        printf("%s\n", use_sso ? "" : "   (password piped on stdin)");
+        printf("\n");
         return 0;
     }
 
-    if (use_sso) {
-        /* No password: hand off entirely to openconnect's SSO handling. */
-        execvp(OPENCONNECT_BIN, oc_argv);
-        fprintf(stderr, "error: failed to exec %s: %s\n",
-                OPENCONNECT_BIN, strerror(errno));
-        return 127;
-    }
-
-    /* Password path: read it from the tty, then feed it to openconnect's
-     * stdin so it never appears in argv or the process list. */
-    char *pw = read_password("VPN password: ");
-    if (!pw) {
-        fprintf(stderr, "error: could not read password\n");
-        return 1;
-    }
-
-    int pipefd[2];
-    if (pipe(pipefd) != 0) {
-        fprintf(stderr, "error: pipe: %s\n", strerror(errno));
-        return 1;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "error: fork: %s\n", strerror(errno));
-        return 1;
-    }
-
-    if (pid == 0) {
-        /* child: openconnect reads the password from stdin */
-        close(pipefd[1]);
-        if (dup2(pipefd[0], STDIN_FILENO) < 0) _exit(127);
-        close(pipefd[0]);
-        execvp(OPENCONNECT_BIN, oc_argv);
-        fprintf(stderr, "error: failed to exec %s: %s\n",
-                OPENCONNECT_BIN, strerror(errno));
-        _exit(127);
-    }
-
-    /* parent: write the password line, then scrub and wait */
-    close(pipefd[0]);
-    size_t len = strlen(pw);
-    if (write(pipefd[1], pw, len) != (ssize_t)len ||
-        write(pipefd[1], "\n", 1) != 1) {
-        /* openconnect may have already taken what it needs; not fatal */
-    }
-    memset(pw, 0, len);
-    free(pw);
-    close(pipefd[1]);
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
-        ;
-
-    if (WIFEXITED(status))
-        return WEXITSTATUS(status);
-    if (WIFSIGNALED(status))
-        return 128 + WTERMSIG(status);
-    return 1;
+    /* Hand off to openconnect. It owns the terminal, so it can prompt for the
+     * password (and any retries / second-factor challenges) interactively. */
+    execvp(OPENCONNECT_BIN, oc_argv);
+    fprintf(stderr, "error: failed to exec %s: %s\n",
+            OPENCONNECT_BIN, strerror(errno));
+    return 127;
 }
