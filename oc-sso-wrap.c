@@ -4,32 +4,33 @@
  *
  * AnyConnect's own client is painful on Linux. OpenConnect speaks the same
  * protocol and is open source, but connecting to Example Org takes a fistful of
- * non-obvious steps:
+ * non-obvious steps, all of which this wrapper handles:
  *
- *   - the gateway uses Microsoft (Entra/Azure AD) SAML single-sign-on, but it
- *     only OFFERS the SSO flow when the client identifies itself as the real
- *     Cisco AnyConnect app. Plain openconnect gets a (dead-end) password form
- *     instead, so we spoof the AnyConnect User-Agent.
- *   - the SSO is "external browser" mode, so the login happens in your real
- *     browser -- which must run as YOU, not root, or it can't find your display
- *     or your saved Microsoft session.
- *   - openconnect itself needs root to create the tun device.
+ *   - The gateway uses Microsoft (Entra/Azure AD) SAML single-sign-on, but it
+ *     only OFFERS the SSO flow to clients that look like the genuine Cisco
+ *     AnyConnect app. Plain openconnect gets a dead-end password form instead,
+ *     so we spoof the AnyConnect User-Agent.
+ *   - The login happens in an EXTERNAL browser, which must run as YOU (to reach
+ *     your display and saved Microsoft session), while openconnect needs ROOT
+ *     to create the tunnel. So we use openconnect's two-phase flow:
+ *         phase 1 (as you):  `openconnect --authenticate` opens the browser and
+ *                            prints an auth cookie once you've signed in.
+ *         phase 2 (as root): `openconnect --cookie-on-stdin` builds the tunnel.
+ *   - openconnect execve()s the --external-browser command directly and does
+ *     NOT search $PATH, so we resolve the browser to an absolute path.
+ *   - vpn.example.edu is Azure Traffic Manager (a CNAME to
+ *     ...trafficmanager.net) load-balanced across several gateways. The SAML
+ *     token is bound to the gateway that issued it, so if the browser and
+ *     openconnect resolve to different gateways the token is rejected. We pin
+ *     the hostname to a single IP in /etc/hosts for the session (and remove it
+ *     afterward, including on Ctrl-C).
+ *   - The server cert chains to Example Org's internal CA (not in the public
+ *     trust store), so its public key is pinned.
  *
- * Those last two pull in opposite directions, so this wrapper uses
- * openconnect's documented two-phase flow:
- *
- *   1. as you (no sudo):  `openconnect --authenticate` opens the browser and,
- *      once you've signed in, prints an auth cookie.
- *   2. as root (sudo):    `openconnect --cookie-on-stdin` uses that cookie to
- *      bring the tunnel up.
- *
- * So you run it WITHOUT sudo; it asks for your sudo password only for phase 2:
+ * Run it WITHOUT sudo; it asks for your sudo password for pinning and the
+ * tunnel:
  *
  *     ./oc-sso-wrap
- *
- * A legacy username/password path (the gateway's AAA fallback) is available
- * with --aaa; it uses the same two-phase flow, just prompting for a password
- * in the terminal instead of opening a browser.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -40,9 +41,13 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 
-#define OC_SSO_WRAP_VERSION "3.0.0"
+#define OC_SSO_WRAP_VERSION "4.0.0"
 
 /* Example Org gateway defaults. Override any of these on the command line. */
 #define DEFAULT_SERVER   "vpn.example.edu"
@@ -64,6 +69,12 @@
 #define DEFAULT_SERVERCERT "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 #define OPENCONNECT_BIN "openconnect"
+#define HOSTS_TAG       "# oc-sso-wrap"   /* marks the /etc/hosts line we own */
+
+/* Set once we add an /etc/hosts pin, so cleanup knows to remove it. Touched
+ * from a signal handler, hence sig_atomic_t. */
+static volatile sig_atomic_t g_pinned = 0;
+static char g_sudo[4096];                 /* absolute path to sudo, for cleanup */
 
 static void usage(const char *argv0)
 {
@@ -72,8 +83,8 @@ static void usage(const char *argv0)
 "\n"
 "Usage: %s [options] [-- openconnect-connect-args...]\n"
 "\n"
-"Run this WITHOUT sudo. It opens your browser for Microsoft (SAML) sign-in,\n"
-"then asks for your sudo password to bring the tunnel up.\n"
+"Run this WITHOUT sudo. It pins the gateway IP, opens your browser for\n"
+"Microsoft (SAML) sign-in, then brings the tunnel up (asking for sudo).\n"
 "\n"
 "Options:\n"
 "  -b, --browser CMD      browser to open for SSO  (default: %s)\n"
@@ -82,6 +93,7 @@ static void usage(const char *argv0)
 "  -p, --protocol PROTO   openconnect protocol     (default: %s)\n"
 "  -c, --servercert PIN   server cert pin fallback (default: built-in)\n"
 "  -A, --useragent STR    HTTP User-Agent          (default: built-in)\n"
+"      --no-pin           don't pin the gateway IP in /etc/hosts\n"
 "      --aaa              use the legacy username/password path instead\n"
 "  -u, --user USER        username (only used with --aaa)\n"
 "  -n, --dry-run          print the commands and exit\n"
@@ -94,7 +106,105 @@ static void usage(const char *argv0)
         DEFAULT_PROTOCOL);
 }
 
-/* Read an fd to EOF into a NUL-terminated malloc'd buffer. */
+/* fork/exec FILE with ARGV, wait, return its exit status (-1 on spawn error).
+ * Uses only async-signal-safe calls so it's also usable from a handler. */
+static int spawn_wait(const char *file, char *const argv[])
+{
+    pid_t p = fork();
+    if (p < 0)
+        return -1;
+    if (p == 0) {
+        execvp(file, argv);
+        _exit(127);
+    }
+    int st;
+    while (waitpid(p, &st, 0) < 0 && errno == EINTR)
+        ;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* Remove our /etc/hosts pin if we added one. Idempotent and handler-safe. */
+static void unpin(void)
+{
+    if (!g_pinned)
+        return;
+    g_pinned = 0;
+    char *argv[] = { (char *)"sudo", (char *)"sed", (char *)"-i",
+                     (char *)"/" HOSTS_TAG "$/d", (char *)"/etc/hosts", NULL };
+    /* execv via the resolved sudo path keeps this async-signal-safe. */
+    pid_t p = fork();
+    if (p < 0)
+        return;
+    if (p == 0) {
+        execv(g_sudo, argv);
+        _exit(127);
+    }
+    int st;
+    while (waitpid(p, &st, 0) < 0 && errno == EINTR)
+        ;
+}
+
+static void on_signal(int s)
+{
+    unpin();
+    _exit(128 + s);
+}
+
+/* Resolve HOST to its first IPv4 address, into OUT. Returns 0 / -1. */
+static int resolve_ipv4(const char *host, char *out, size_t n)
+{
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res)
+        return -1;
+    struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
+    int rc = inet_ntop(AF_INET, &sa->sin_addr, out, (socklen_t)n) ? 0 : -1;
+    freeaddrinfo(res);
+    return rc;
+}
+
+/* Add an `IP HOST # oc-sso-wrap` line to /etc/hosts (removing any stale one
+ * first). IP and HOST are passed as sh positional args to avoid injection. */
+static int pin_hosts(const char *ip, const char *host)
+{
+    char *rm[] = { (char *)"sudo", (char *)"sed", (char *)"-i",
+                   (char *)"/" HOSTS_TAG "$/d", (char *)"/etc/hosts", NULL };
+    spawn_wait("sudo", rm);
+    char *add[] = {
+        (char *)"sudo", (char *)"sh", (char *)"-c",
+        (char *)"printf '%s %s " HOSTS_TAG "\\n' \"$1\" \"$2\" >> /etc/hosts",
+        (char *)"sh", (char *)ip, (char *)host, NULL
+    };
+    return spawn_wait("sudo", add);
+}
+
+/* Resolve a command to an absolute path via $PATH, because openconnect
+ * execve()s the --external-browser value directly and does NOT search PATH.
+ * A value already containing '/' is returned as-is. malloc'd or NULL. */
+static char *which(const char *cmd)
+{
+    if (strchr(cmd, '/'))
+        return strdup(cmd);
+    const char *path = getenv("PATH");
+    if (!path || !*path)
+        path = "/usr/local/bin:/usr/bin:/bin";
+    char *dirs = strdup(path);
+    if (!dirs)
+        return NULL;
+    char *saveptr = NULL, *found = NULL;
+    for (char *d = strtok_r(dirs, ":", &saveptr); d;
+         d = strtok_r(NULL, ":", &saveptr)) {
+        char cand[4096];
+        snprintf(cand, sizeof cand, "%s/%s", d, cmd);
+        if (access(cand, X_OK) == 0) { found = strdup(cand); break; }
+    }
+    free(dirs);
+    return found;
+}
+
+/* Read FD to EOF into a NUL-terminated malloc'd buffer. */
 static char *slurp_fd(int fd)
 {
     size_t cap = 4096, len = 0;
@@ -120,32 +230,7 @@ static char *slurp_fd(int fd)
     return buf;
 }
 
-/* Resolve a command to an absolute path by searching $PATH, because
- * openconnect execve()s the --external-browser value directly and does NOT
- * search PATH itself. Returns malloc'd path, or NULL if not found/executable.
- * A value that already contains '/' is returned as-is. */
-static char *which(const char *cmd)
-{
-    if (strchr(cmd, '/'))
-        return strdup(cmd);
-    const char *path = getenv("PATH");
-    if (!path || !*path)
-        path = "/usr/local/bin:/usr/bin:/bin";
-    char *dirs = strdup(path);
-    if (!dirs)
-        return NULL;
-    char *saveptr = NULL, *found = NULL;
-    for (char *d = strtok_r(dirs, ":", &saveptr); d;
-         d = strtok_r(NULL, ":", &saveptr)) {
-        char cand[4096];
-        snprintf(cand, sizeof cand, "%s/%s", d, cmd);
-        if (access(cand, X_OK) == 0) { found = strdup(cand); break; }
-    }
-    free(dirs);
-    return found;
-}
-
-/* Extract VALUE from a `KEY='VALUE'` line in buf. Returns malloc'd or NULL. */
+/* Extract VALUE from a `KEY='VALUE'` line in BUF. malloc'd or NULL. */
 static char *extract(const char *buf, const char *key)
 {
     char needle[64];
@@ -175,7 +260,7 @@ int main(int argc, char **argv)
     const char *servercert = DEFAULT_SERVERCERT;
     const char *useragent  = DEFAULT_USERAGENT;
     const char *browser    = "xdg-open";
-    int use_aaa = 0, dry_run = 0, ua_set = 0;
+    int use_aaa = 0, dry_run = 0, ua_set = 0, no_pin = 0;
 
     /* Find a `--' separator: args after it go to the phase-2 openconnect. */
     int passthrough_at = argc;
@@ -198,6 +283,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a,"-c")||!strcmp(a,"--servercert")) { NEEDARG(); servercert=argv[++i]; }
         else if (!strcmp(a,"-A")||!strcmp(a,"--useragent"))  { NEEDARG(); useragent=argv[++i]; ua_set=1; }
         else if (!strcmp(a,"-u")||!strcmp(a,"--user"))       { NEEDARG(); user=argv[++i]; }
+        else if (!strcmp(a,"--no-pin"))                      { no_pin=1; }
         else if (!strcmp(a,"--aaa"))                         { use_aaa=1; }
         else if (!strcmp(a,"-n")||!strcmp(a,"--dry-run"))    { dry_run=1; }
         else if (!strcmp(a,"-h")||!strcmp(a,"--help"))       { usage(argv[0]); return 0; }
@@ -221,11 +307,11 @@ int main(int argc, char **argv)
         fprintf(stderr,
             "error: run this WITHOUT sudo.\n"
             "Phase 1 must open the browser as you (root has no display or\n"
-            "saved login); the wrapper escalates with sudo for the tunnel.\n");
+            "saved login); the wrapper escalates with sudo when it needs to.\n");
         return 2;
     }
 
-    /* --- Phase 1: authenticate as the current user --- */
+    /* --- Build phase-1 (authenticate as the current user) argv --- */
     char proto_arg[64], cert_arg[256], group_arg[256], ua_arg[320],
          browser_arg[256], user_arg[256];
     snprintf(proto_arg, sizeof proto_arg, "--protocol=%s", protocol);
@@ -263,6 +349,8 @@ int main(int argc, char **argv)
     p1[n] = NULL;
 
     if (dry_run) {
+        printf("pin:              %s -> (first IPv4) in /etc/hosts%s\n", server,
+               no_pin ? " [disabled]" : "");
         printf("phase 1 (as you):");
         for (int i = 0; p1[i]; i++) printf(" %s", p1[i]);
         printf("\nphase 2 (sudo):   sudo %s %s --cookie-on-stdin"
@@ -271,8 +359,40 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    /* Run phase 1, capturing its stdout (the COOKIE=... block) while letting
-     * its stderr and stdin stay on the terminal (browser prompts, etc.). */
+    /* --- Pin the gateway to one IP so browser and openconnect agree --- */
+    if (!no_pin) {
+        char ip[64];
+        if (resolve_ipv4(server, ip, sizeof ip) != 0) {
+            fprintf(stderr, "warning: could not resolve %s; continuing "
+                            "without IP pin (SSO may fail if load-balanced)\n",
+                    server);
+        } else {
+            char *s = which("sudo");
+            if (!s) {
+                fprintf(stderr, "warning: sudo not found; skipping IP pin\n");
+            } else {
+                strncpy(g_sudo, s, sizeof g_sudo - 1);
+                free(s);
+                struct sigaction sa;
+                memset(&sa, 0, sizeof sa);
+                sa.sa_handler = on_signal;
+                sigemptyset(&sa.sa_mask);
+                sigaction(SIGINT, &sa, NULL);
+                sigaction(SIGTERM, &sa, NULL);
+                sigaction(SIGHUP, &sa, NULL);
+                atexit(unpin);
+                fprintf(stderr, "Pinning %s -> %s for this session (sudo)...\n",
+                        server, ip);
+                if (pin_hosts(ip, server) == 0)
+                    g_pinned = 1;
+                else
+                    fprintf(stderr, "warning: could not pin gateway IP; "
+                                    "SSO may fail if load-balanced\n");
+            }
+        }
+    }
+
+    /* --- Phase 1: run authenticate, capture its stdout (COOKIE=... block) --- */
     int out[2];
     if (pipe(out) != 0) {
         fprintf(stderr, "error: pipe: %s\n", strerror(errno));
@@ -374,6 +494,8 @@ int main(int argc, char **argv)
     int status2 = 0;
     while (waitpid(pid2, &status2, 0) < 0 && errno == EINTR)
         ;
+
+    /* atexit(unpin) removes the /etc/hosts pin on the way out. */
     if (WIFEXITED(status2))
         return WEXITSTATUS(status2);
     if (WIFSIGNALED(status2))
