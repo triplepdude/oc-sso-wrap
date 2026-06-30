@@ -5,6 +5,44 @@ AnyConnect is not fun on Linux. This is a tiny, dependency-free launcher around
 that speaks Cisco AnyConnect — preconfigured for **Example Org's VPN**
 (`vpn.example.edu`).
 
+## Status (not yet connecting)
+
+**Current state: every layer works except the gateway's final authorization.**
+The full Microsoft (Entra/Azure AD) SAML login succeeds and the gateway issues a
+valid SSO token, but submitting that token always returns
+`<error id="24">Authentication failed.</error>`.
+
+This is **not** a bug in any one client — it reproduces identically across four
+independent implementations:
+
+| Approach | Result |
+| --- | --- |
+| openconnect external-browser (HPKE/STRAP), v9.12 and v9.21 | `error 24` |
+| openconnect v9.21 + a patch adding `X-AnyConnect-STRAP-Verify` | `error 24` |
+| `sso-login.py` — hand-written `single-sign-on-v2` webview, one session, full cookie replay | `error 24` |
+| Same, spoofing a Windows User-Agent + device-id | `error 24` |
+
+The official Cisco Secure Client connects fine on the same account from
+**Windows and Mac** (password + MFA). Since every
+Linux client fails the same way after a *successful* login, the most likely
+cause is **server-side authorization** — Azure conditional access / device
+compliance (managed Win/Mac present a device certificate or PRT so the SAML
+assertion carries a "compliant device" claim the gateway requires; an unmanaged
+Linux box gets a valid login but an assertion without that claim).
+
+What's needed to get past it (any one):
+
+1. Confirmation from Example Org IT whether Linux/openconnect is supported and
+   what it requires (managed device, client certificate, specific group).
+2. The device/user **certificate** the official client presents — feed it to
+   openconnect via `--certificate`/`--key`.
+3. A capture of the working Mac/Windows client's auth-reply to diff against.
+
+Everything below documents the working plumbing that gets all the way to the
+token; only the final authorization is unresolved.
+
+---
+
 It bakes in the things you'd otherwise have to discover and remember every time:
 
 - the **protocol** (`anyconnect`),
