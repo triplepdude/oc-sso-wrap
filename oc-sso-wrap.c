@@ -1,9 +1,9 @@
 /*
- * oc-sso-wrap -- a tiny, dependency-free launcher around OpenConnect for the
- * Example Org (vpn.example.edu) Cisco AnyConnect VPN.
+ * oc-sso-wrap -- a tiny, dependency-free launcher around OpenConnect for a
+ * Cisco AnyConnect (ASA) VPN that uses Microsoft SAML single-sign-on.
  *
  * AnyConnect's own client is painful on Linux. OpenConnect speaks the same
- * protocol and is open source, but connecting to Example Org takes a fistful of
+ * protocol and is open source, but connecting to an SSO-only gateway takes a fistful of
  * non-obvious steps, all of which this wrapper handles:
  *
  *   - The gateway uses Microsoft (Entra/Azure AD) SAML single-sign-on, but it
@@ -18,14 +18,18 @@
  *         phase 2 (as root): `openconnect --cookie-on-stdin` builds the tunnel.
  *   - openconnect execve()s the --external-browser command directly and does
  *     NOT search $PATH, so we resolve the browser to an absolute path.
- *   - vpn.example.edu is Azure Traffic Manager (a CNAME to
- *     ...trafficmanager.net) load-balanced across several gateways. The SAML
+ *   - The gateway hostname may be load-balanced (e.g. via a DNS traffic
+ *     manager) across several gateways. The SAML
  *     token is bound to the gateway that issued it, so if the browser and
  *     openconnect resolve to different gateways the token is rejected. We pin
  *     the hostname to a single IP in /etc/hosts for the session (and remove it
  *     afterward, including on Ctrl-C).
- *   - The server cert chains to Example Org's internal CA (not in the public
- *     trust store), so its public key is pinned.
+ *   - If the server cert chains to a private CA (not in the public trust
+ *     store), its public key can be pinned.
+ *
+ * Bake your gateway's settings in at build time (none are committed here):
+ *
+ *     make SERVER=vpn.example.edu GROUP=MY_SSO_GROUP SERVERCERT=pin-sha256:...
  *
  * Run it WITHOUT sudo; it asks for your sudo password for pinning and the
  * tunnel:
@@ -47,11 +51,19 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 
-#define OC_SSO_WRAP_VERSION "4.0.0"
+#define OC_SSO_WRAP_VERSION "4.1.0"
 
-/* Example Org gateway defaults. Override any of these on the command line. */
-#define DEFAULT_SERVER   "vpn.example.edu"
-#define DEFAULT_GROUP    "EXAMPLE_SSO"
+/*
+ * Gateway defaults. Site-specific values are deliberately NOT committed; supply
+ * them at build time (make SERVER=... GROUP=... SERVERCERT=..., see Makefile)
+ * or at run time (-s / -g / -c). Empty means "not set".
+ */
+#ifndef DEFAULT_SERVER
+#define DEFAULT_SERVER   ""
+#endif
+#ifndef DEFAULT_GROUP
+#define DEFAULT_GROUP    ""
+#endif
 #define DEFAULT_PROTOCOL "anyconnect"
 /*
  * The gateway only serves the SAML SSO flow to clients that look like the real
@@ -60,13 +72,15 @@
  */
 #define DEFAULT_USERAGENT "AnyConnect Linux_64 4.10.05111"
 /*
- * SHA-256 public-key pin of the gateway certificate, used as a fallback if the
- * authenticate phase doesn't report one. Example Org chains its server cert to
- * an internal CA ("Example Org Issuing CA") not in the system trust store, so
- * without a pin openconnect would fail verification. Re-derive it any time:
- *   openconnect --authenticate vpn.example.edu   (it prints the pin)
+ * Optional SHA-256 public-key pin of the gateway certificate, used as a
+ * fallback if the authenticate phase doesn't report one. Needed when the
+ * gateway's cert chains to a private CA not in the system trust store.
+ * Derive it with:
+ *   openconnect --authenticate <your-gateway>   (it prints the pin)
  */
-#define DEFAULT_SERVERCERT "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+#ifndef DEFAULT_SERVERCERT
+#define DEFAULT_SERVERCERT ""
+#endif
 
 #define OPENCONNECT_BIN "openconnect"
 #define HOSTS_TAG       "# oc-sso-wrap"   /* marks the /etc/hosts line we own */
@@ -79,7 +93,7 @@ static char g_sudo[4096];                 /* absolute path to sudo, for cleanup 
 static void usage(const char *argv0)
 {
     fprintf(stderr,
-"oc-sso-wrap %s -- OpenConnect launcher for vpn.example.edu\n"
+"oc-sso-wrap %s -- OpenConnect launcher for AnyConnect SAML SSO VPNs\n"
 "\n"
 "Usage: %s [options] [-- openconnect-connect-args...]\n"
 "\n"
@@ -91,7 +105,7 @@ static void usage(const char *argv0)
 "  -g, --group GROUP      auth group               (default: %s)\n"
 "  -s, --server HOST      VPN gateway              (default: %s)\n"
 "  -p, --protocol PROTO   openconnect protocol     (default: %s)\n"
-"  -c, --servercert PIN   server cert pin fallback (default: built-in)\n"
+"  -c, --servercert PIN   server cert pin fallback (default: %s)\n"
 "  -A, --useragent STR    HTTP User-Agent          (default: built-in)\n"
 "      --no-pin           don't pin the gateway IP in /etc/hosts\n"
 "      --aaa              use the legacy username/password path instead\n"
@@ -102,8 +116,11 @@ static void usage(const char *argv0)
 "\n"
 "Anything after `--' is passed straight through to the phase-2 (tunnel)\n"
 "openconnect, e.g. `-- --background'.\n",
-        OC_SSO_WRAP_VERSION, argv0, "xdg-open", DEFAULT_GROUP, DEFAULT_SERVER,
-        DEFAULT_PROTOCOL);
+        OC_SSO_WRAP_VERSION, argv0, "xdg-open",
+        *DEFAULT_GROUP ? DEFAULT_GROUP : "(none)",
+        *DEFAULT_SERVER ? DEFAULT_SERVER : "(none, required)",
+        DEFAULT_PROTOCOL,
+        *DEFAULT_SERVERCERT ? "built-in" : "(none)");
 }
 
 /* fork/exec FILE with ARGV, wait, return its exit status (-1 on spawn error).
@@ -297,6 +314,13 @@ int main(int argc, char **argv)
     if (use_aaa && !ua_set)
         useragent = NULL;
 
+    if (!server || !*server) {
+        fprintf(stderr, "error: no VPN gateway set; pass -s HOST or build with\n"
+                        "  make SERVER=vpn.example.edu\n\n");
+        usage(argv[0]);
+        return 2;
+    }
+
     if (use_aaa && !user) {
         fprintf(stderr, "error: --aaa requires --user\n\n");
         usage(argv[0]);
@@ -322,8 +346,10 @@ int main(int argc, char **argv)
     int n = 0;
     p1[n++] = (char *)OPENCONNECT_BIN;
     p1[n++] = proto_arg;
-    p1[n++] = cert_arg;
-    p1[n++] = group_arg;
+    if (*servercert)
+        p1[n++] = cert_arg;
+    if (*group)
+        p1[n++] = group_arg;
     if (useragent) {
         snprintf(ua_arg, sizeof ua_arg, "--useragent=%s", useragent);
         p1[n++] = ua_arg;
@@ -438,7 +464,7 @@ int main(int argc, char **argv)
     if (!curl || !*curl)
         curl = (char *)server;            /* fall back to the gateway host */
     if (!fp || !*fp)
-        fp = (char *)servercert;          /* fall back to the built-in pin */
+        fp = (char *)servercert;          /* fall back to the built-in pin (may be empty) */
 
     /* --- Phase 2: build the tunnel as root, feeding the cookie on stdin --- */
     char fp_arg[256], resolve_arg[256];
@@ -449,7 +475,8 @@ int main(int argc, char **argv)
     p2[m++] = (char *)"sudo";
     p2[m++] = (char *)OPENCONNECT_BIN;
     p2[m++] = proto_arg;
-    p2[m++] = fp_arg;
+    if (*fp)
+        p2[m++] = fp_arg;
     p2[m++] = (char *)"--cookie-on-stdin";
     if (useragent)
         p2[m++] = ua_arg;

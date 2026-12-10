@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """
-sso-login.py -- get a Cisco AnyConnect connection cookie for vpn.example.edu
+sso-login.py -- get a Cisco AnyConnect connection cookie for an ASA gateway
 via Microsoft (SAML) single-sign-on, done ENTIRELY inside one WebKitGTK session.
 
 Why one session: the gateway binds the SSO token to the exact session (cookies
@@ -21,10 +21,17 @@ AnyConnect client does init + SAML + token-submit all in one session; so do we:
          COOKIE=webvpn=...
          SERVER=https://vpn.example.edu
 
+Site settings are not committed; pass them as options or environment variables:
+    -s / OC_SERVER   gateway host            (required)
+    -g / OC_GROUP    auth group              (optional)
+    --cert-sha256 / OC_CERT_SHA256  SHA-256 of the gateway's leaf cert (optional
+                     but recommended: WebKit can't pin, so this is checked first)
+
 Run with the SYSTEM python (needs gi/WebKit2): /usr/bin/python3, as your user.
 Deps: python3-gi, gir1.2-webkit2-4.1 (stock Ubuntu/GNOME).
 """
 
+import os
 import sys
 import ssl
 import json
@@ -33,15 +40,13 @@ import argparse
 import http.client
 import xml.etree.ElementTree as ET
 
-DEFAULT_SERVER = "vpn.example.edu"
-DEFAULT_GROUP = "EXAMPLE_SSO"
+DEFAULT_SERVER = os.environ.get("OC_SERVER", "")
+DEFAULT_GROUP = os.environ.get("OC_GROUP", "")
 # Present as the Windows client (the gateway/Azure side may authorize by
 # platform; the real client that works for this account is on Windows).
 DEFAULT_UA = "AnyConnect Windows 4.10.05111"
 DEFAULT_DEVICE = "win"
-DEFAULT_CERT_SHA256 = (
-    "0000000000000000000000000000000000000000000000000000000000000000"
-)
+DEFAULT_CERT_SHA256 = os.environ.get("OC_CERT_SHA256", "")
 
 
 def log(*a):
@@ -50,7 +55,7 @@ def log(*a):
 
 def verify_pin(host, expected_sha256):
     """Quick TLS-pin check before we hand the session to WebKit (which can't
-    pin). Confirms we're really talking to the Example Org gateway."""
+    pin). Confirms we're really talking to the real gateway."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -81,8 +86,8 @@ def init_xml(host, group, ver, device=DEFAULT_DEVICE):
         f"<device-id>{device}</device-id>"
         "<capabilities><auth-method>single-sign-on-v2</auth-method></capabilities>"
         f"<group-access>https://{host}/</group-access>"
-        f"<group-select>{group}</group-select>"
-        "</config-auth>"
+        + (f"<group-select>{group}</group-select>" if group else "")
+        + "</config-auth>"
     )
 
 
@@ -94,8 +99,8 @@ def auth_reply_xml(group, opaque_xml, token, ver, device=DEFAULT_DEVICE):
         f"<device-id>{device}</device-id>"
         f"{opaque_xml}"
         f"<auth><sso-token>{token}</sso-token></auth>"
-        f"<group-select>{group}</group-select>"
-        "</config-auth>"
+        + (f"<group-select>{group}</group-select>" if group else "")
+        + "</config-auth>"
     )
 
 
@@ -121,11 +126,16 @@ def main():
     ap.add_argument("-A", "--useragent", default=DEFAULT_UA)
     ap.add_argument("--cert-sha256", default=DEFAULT_CERT_SHA256)
     args = ap.parse_args()
+    if not args.server:
+        ap.error("no gateway set: pass -s HOST or set OC_SERVER")
     host = args.server
     ver = args.useragent.split()[-1]
 
-    log(f"[*] pin-checking {host} ...")
-    verify_pin(host, args.cert_sha256)
+    if args.cert_sha256:
+        log(f"[*] pin-checking {host} ...")
+        verify_pin(host, args.cert_sha256)
+    else:
+        log("[!] no --cert-sha256 given: gateway certificate NOT verified")
 
     import gi
     gi.require_version("Gtk", "3.0")
@@ -142,7 +152,7 @@ def main():
 
     win = Gtk.Window()
     win.set_default_size(540, 760)
-    win.set_title("Example Org VPN sign-in")
+    win.set_title("VPN sign-in")
     view = WebKit2.WebView()
     view.get_settings().set_user_agent(args.useragent)
     win.add(view)

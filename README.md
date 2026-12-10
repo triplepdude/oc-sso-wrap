@@ -2,8 +2,9 @@
 
 AnyConnect is not fun on Linux. This is a tiny, dependency-free launcher around
 [OpenConnect](https://www.infradead.org/openconnect/) — the open-source client
-that speaks Cisco AnyConnect — preconfigured for **Example Org's VPN**
-(`vpn.example.edu`).
+that speaks Cisco AnyConnect — for gateways (Cisco ASA) that use Microsoft
+SAML single-sign-on. Your gateway's settings are baked in at build time, so
+none of them live in this repository (see [Build](#build)).
 
 ## Status (not yet connecting)
 
@@ -23,8 +24,7 @@ independent implementations:
 | Same, spoofing a Windows User-Agent + device-id | `error 24` |
 
 The official Cisco Secure Client connects fine on the same account from
-**Windows and Mac** (password + MFA). Since every
-Linux client fails the same way after a *successful* login, the most likely
+**Windows and Mac**. Since every Linux client fails the same way after a *successful* login, the most likely
 cause is **server-side authorization** — Azure conditional access / device
 compliance (managed Win/Mac present a device certificate or PRT so the SAML
 assertion carries a "compliant device" claim the gateway requires; an unmanaged
@@ -32,7 +32,7 @@ Linux box gets a valid login but an assertion without that claim).
 
 What's needed to get past it (any one):
 
-1. Confirmation from Example Org IT whether Linux/openconnect is supported and
+1. Confirmation from your IT department whether Linux/openconnect is supported and
    what it requires (managed device, client certificate, specific group).
 2. The device/user **certificate** the official client presents — feed it to
    openconnect via `--certificate`/`--key`.
@@ -50,9 +50,9 @@ It bakes in the things you'd otherwise have to discover and remember every time:
   offers a dead-end password form (see below),
 - **external-browser SAML SSO** so you log in with Microsoft like you normally
   do,
-- the gateway's **server-certificate pin** (Example Org uses an internal CA that
-  isn't in the public trust store, so verification fails without it),
-- the **auth group** (`EXAMPLE_SSO`), and
+- the gateway's **server-certificate pin** (needed when the gateway's cert
+  chains to a private CA that isn't in the public trust store),
+- the **auth group**, and
 - the **two-phase split** that lets the browser run as you while the tunnel runs
   as root.
 
@@ -60,7 +60,7 @@ So connecting becomes one command and a browser login.
 
 ## How the gateway actually authenticates
 
-`vpn.example.edu` is a Cisco ASA running the AnyConnect protocol with
+The gateway is a Cisco ASA running the AnyConnect protocol with
 Microsoft (Entra/Azure AD) **SAML single-sign-on**. Two catches:
 
 1. The ASA only serves the SSO flow to clients that identify themselves as the
@@ -86,7 +86,7 @@ Microsoft (Entra/Azure AD) **SAML single-sign-on**. Two catches:
 A legacy username/password path is still available via `--aaa` for the rare
 account that uses it (same two-phase flow, prompting for a password in the
 terminal instead of opening a browser), but SSO is the default and the one that
-works for Example Org.
+works with SSO-only gateways.
 
 ## Requirements (Ubuntu / Debian)
 
@@ -101,9 +101,19 @@ no third-party dependencies.
 
 ## Build
 
+Pass your gateway's settings to `make`; they're compiled into the binary as
+defaults so they never have to be committed:
+
 ```sh
-make
+make SERVER=vpn.example.edu GROUP=MY_SSO_GROUP SERVERCERT=pin-sha256:...
 ```
+
+All three are optional. Without `SERVER`, pass `-s HOST` every time you run it;
+without `SERVERCERT`, openconnect verifies the certificate normally (see
+[Verifying / updating the certificate pin](#verifying--updating-the-certificate-pin)
+to derive one). `sso-login.py` reads the same settings from `-s`/`-g`/
+`--cert-sha256` or the `OC_SERVER`/`OC_GROUP`/`OC_CERT_SHA256` environment
+variables.
 
 Optionally install it system-wide:
 
@@ -141,10 +151,10 @@ Only if your account uses the old AAA path instead of SSO:
 
 ```
   -b, --browser CMD      browser to open for SSO  (default: xdg-open)
-  -g, --group GROUP      auth group               (default: EXAMPLE_SSO)
-  -s, --server HOST      VPN gateway              (default: vpn.example.edu)
+  -g, --group GROUP      auth group               (default: built-in, if any)
+  -s, --server HOST      VPN gateway              (default: built-in, else required)
   -p, --protocol PROTO   openconnect protocol     (default: anyconnect)
-  -c, --servercert PIN   server cert pin fallback (default: built-in)
+  -c, --servercert PIN   server cert pin fallback (default: built-in, if any)
   -A, --useragent STR    HTTP User-Agent          (default: built-in)
       --aaa              use the legacy username/password path instead
   -u, --user USER        username (only used with --aaa)
@@ -162,15 +172,15 @@ Anything after a `--` is passed straight through to the phase-2 (tunnel)
 
 ## Verifying / updating the certificate pin
 
-The built-in pin can change if Example Org rotates the gateway certificate. To
+The built-in pin changes if the gateway certificate is rotated. To
 re-derive it, run:
 
 ```sh
-openconnect --authenticate vpn.example.edu
+openconnect --authenticate vpn.example.edu   # your gateway
 ```
 
 openconnect prints a line like `--servercert pin-sha256:...`. Pass that value
-with `-c`, or update `DEFAULT_SERVERCERT` in `oc-sso-wrap.c` and rebuild.
+with `-c`, or rebuild with `make SERVERCERT=pin-sha256:...`.
 
 ## License
 
